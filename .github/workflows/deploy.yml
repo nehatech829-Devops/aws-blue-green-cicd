@@ -1,0 +1,198 @@
+
+name: Blue Green CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Choose deployment or rollback"
+        required: true
+        type: choice
+        options:
+          - deploy
+          - rollback
+        default: deploy
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: us-east-1
+  INSTANCE_ID: i-0afb15d9673996669
+
+  LISTENER_ARN: arn:aws:elasticloadbalancing:us-east-1:333347372897:listener/app/blue-green-alb/21e64fef31aafcdd/bb820c00414db4a8
+
+  BLUE_TG: arn:aws:elasticloadbalancing:us-east-1:333347372897:targetgroup/blue-green-blue-tg/cc5ed0b4eb7425a4
+
+  GREEN_TG: arn:aws:elasticloadbalancing:us-east-1:333347372897:targetgroup/blue-green-green-tg/3f14a26617f98178
+
+jobs:
+  deploy:
+    name: Test and Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout source code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Python
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 3. Install dependencies
+      - name: Install dependencies
+        run: |
+          pip install -r app/requirements.txt
+          pip install pytest
+
+      # 4. Run unit tests
+      - name: Run unit tests
+        run: python -m pytest tests/ -v
+
+      # 5. Authenticate to AWS using OIDC
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # 6. Manual rollback to Blue
+      - name: Rollback to Blue
+        if: github.event.inputs.operation == 'rollback'
+        run: |
+          aws elbv2 modify-listener \
+            --listener-arn "$LISTENER_ARN" \
+            --default-actions "Type=forward,TargetGroupArn=$BLUE_TG"
+
+          echo "Traffic successfully switched back to Blue."
+
+      # 7. Deploy new version to Green using SSM
+      - name: Deploy Green through SSM
+        if: github.event.inputs.operation != 'rollback'
+        run: |
+          COMMIT_SHA="${GITHUB_SHA}"
+
+          COMMAND="curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${COMMIT_SHA}/scripts/deploy-green.sh -o /tmp/deploy-green.sh && chmod +x /tmp/deploy-green.sh && /tmp/deploy-green.sh ${COMMIT_SHA}"
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "commands=$COMMAND" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM command ID: $COMMAND_ID"
+
+          for _ in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --query "StandardOutputContent" \
+                --output text
+              exit 0
+            fi
+
+            if [[ "$STATUS" == "Failed" || "$STATUS" == "Cancelled" || "$STATUS" == "TimedOut" ]]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --output json
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+          echo "Deployment timed out"
+          exit 1
+
+      # 8. Verify Green target health
+      - name: Wait for Green target health
+        if: github.event.inputs.operation != 'rollback'
+        run: |
+          for _ in $(seq 1 30); do
+            HEALTH=$(aws elbv2 describe-target-health \
+              --target-group-arn "$GREEN_TG" \
+              --query "TargetHealthDescriptions[?Target.Id=='$INSTANCE_ID' && TargetHealth.State=='healthy'] | length(@)" \
+              --output text)
+
+            echo "Healthy Green targets: $HEALTH"
+
+            if [ "$HEALTH" = "1" ]; then
+              echo "Green target is healthy."
+              exit 0
+            fi
+
+            sleep 10
+          done
+
+          echo "Green target did not become healthy. Traffic remains on Blue."
+          exit 1
+
+      # 9. Switch traffic to Green
+      - name: Switch traffic to Green
+        if: github.event.inputs.operation != 'rollback'
+        run: |
+          aws elbv2 modify-listener \
+            --listener-arn "$LISTENER_ARN" \
+            --default-actions "Type=forward,TargetGroupArn=$GREEN_TG"
+
+          echo "Traffic successfully switched to Green."
+
+      # 10. Verify application through ALB
+      - name: Verify application through ALB
+        if: github.event.inputs.operation != 'rollback'
+        id: verify
+        continue-on-error: true
+        run: |
+          ALB_URL="http://blue-green-alb-1710686806.us-east-1.elb.amazonaws.com"
+          EXPECTED_VERSION="${GITHUB_SHA}"
+
+          for _ in $(seq 1 10); do
+            RESPONSE=$(curl -fsS "$ALB_URL/version" || true)
+            echo "Response: $RESPONSE"
+
+            if echo "$RESPONSE" | grep -q "$EXPECTED_VERSION"; then
+              echo "Deployment verified successfully."
+              exit 0
+            fi
+
+            sleep 5
+          done
+
+          echo "Green deployment verification failed."
+          exit 1
+
+      # 11. Automatic rollback if verification fails
+      - name: Automatic rollback to Blue
+        if: github.event.inputs.operation != 'rollback' && steps.verify.outcome == 'failure'
+        run: |
+          aws elbv2 modify-listener \
+            --listener-arn "$LISTENER_ARN" \
+            --default-actions "Type=forward,TargetGroupArn=$BLUE_TG"
+
+          echo "Automatic rollback completed. Traffic returned to Blue."
+
+      # 12. Mark deployment as failed after rollback
+      - name: Fail workflow after rollback
+        if: github.event.inputs.operation != 'rollback' && steps.verify.outcome == 'failure'
+        run: |
+          echo "Deployment failed. Rollback was attempted."
+          exit 1
