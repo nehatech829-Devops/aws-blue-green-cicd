@@ -1,0 +1,32 @@
+version: 0.2
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - echo "Installing dependencies..."
+      - pip install -r app/requirements.txt
+      - pip install pytest
+
+  pre_build:
+    commands:
+      - echo "Running unit tests..."
+      - python -m pytest tests/ -v
+
+  build:
+    commands:
+      - echo "Packaging application..."
+      - mkdir -p package
+      - cp -r app package/
+      - cp appspec.yml package/
+      - cp -r scripts package/
+
+  post_build:
+    commands:
+      - echo "Build completed successfully!"
+
+artifacts:
+  base-directory: package
+  files:
+    - '**/*'
