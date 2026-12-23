@@ -1,4 +1,3 @@
-
 name: Blue Green CI/CD Pipeline
 
 on:
@@ -21,14 +20,15 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: blue-green-deployment
+  cancel-in-progress: false
+
 env:
   AWS_REGION: us-east-1
   INSTANCE_ID: i-0afb15d9673996669
-
   LISTENER_ARN: arn:aws:elasticloadbalancing:us-east-1:333347372897:listener/app/blue-green-alb/21e64fef31aafcdd/bb820c00414db4a8
-
   BLUE_TG: arn:aws:elasticloadbalancing:us-east-1:333347372897:targetgroup/blue-green-blue-tg/cc5ed0b4eb7425a4
-
   GREEN_TG: arn:aws:elasticloadbalancing:us-east-1:333347372897:targetgroup/blue-green-green-tg/3f14a26617f98178
 
 jobs:
@@ -74,7 +74,17 @@ jobs:
 
           echo "Traffic successfully switched back to Blue."
 
-      # 7. Deploy new version to Green using SSM
+      # 7. Keep Blue active during Green deployment
+      - name: Keep Blue active
+        if: github.event.inputs.operation != 'rollback'
+        run: |
+          aws elbv2 modify-listener \
+            --listener-arn "$LISTENER_ARN" \
+            --default-actions "Type=forward,TargetGroupArn=$BLUE_TG"
+
+          echo "Blue remains active during Green deployment."
+
+      # 8. Deploy new version to Green using SSM
       - name: Deploy Green through SSM
         if: github.event.inputs.operation != 'rollback'
         run: |
@@ -123,7 +133,17 @@ jobs:
           echo "Deployment timed out"
           exit 1
 
-      # 8. Verify Green target health
+      # 9. Attach Green with zero traffic
+      - name: Register Green target group with listener
+        if: github.event.inputs.operation != 'rollback'
+        run: |
+          aws elbv2 modify-listener \
+            --listener-arn "$LISTENER_ARN" \
+            --default-actions "Type=forward,ForwardConfig={TargetGroups=[{TargetGroupArn=$BLUE_TG,Weight=100},{TargetGroupArn=$GREEN_TG,Weight=0}]}"
+
+          echo "Green attached with 0% traffic. Blue remains active."
+
+      # 10. Verify Green target health
       - name: Wait for Green target health
         if: github.event.inputs.operation != 'rollback'
         run: |
@@ -146,7 +166,7 @@ jobs:
           echo "Green target did not become healthy. Traffic remains on Blue."
           exit 1
 
-      # 9. Switch traffic to Green
+      # 11. Switch traffic to Green
       - name: Switch traffic to Green
         if: github.event.inputs.operation != 'rollback'
         run: |
@@ -156,7 +176,7 @@ jobs:
 
           echo "Traffic successfully switched to Green."
 
-      # 10. Verify application through ALB
+      # 12. Verify application through ALB
       - name: Verify application through ALB
         if: github.event.inputs.operation != 'rollback'
         id: verify
@@ -180,7 +200,7 @@ jobs:
           echo "Green deployment verification failed."
           exit 1
 
-      # 11. Automatic rollback if verification fails
+      # 13. Automatic rollback if verification fails
       - name: Automatic rollback to Blue
         if: github.event.inputs.operation != 'rollback' && steps.verify.outcome == 'failure'
         run: |
@@ -190,7 +210,7 @@ jobs:
 
           echo "Automatic rollback completed. Traffic returned to Blue."
 
-      # 12. Mark deployment as failed after rollback
+      # 14. Mark deployment as failed after rollback
       - name: Fail workflow after rollback
         if: github.event.inputs.operation != 'rollback' && steps.verify.outcome == 'failure'
         run: |
