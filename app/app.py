@@ -1,8 +1,9 @@
+import os
 from flask import Flask, jsonify
 
 app = Flask(__name__)
 
-APP_VERSION = "1.0"
+APP_VERSION = os.environ.get("APP_VERSION", "1.0")
 
 @app.route("/")
 def home():
@@ -25,4 +26,5 @@ def version():
     })
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
